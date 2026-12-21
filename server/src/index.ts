@@ -1,0 +1,463 @@
+import express, { Request, Response, NextFunction } from 'express';
+import http from 'http';
+import { WebSocketServer, WebSocket } from 'ws';
+import { Pool } from 'pg';
+import cors from 'cors';
+import dotenv from 'dotenv';
+import bcrypt from 'bcryptjs';
+import jwt from 'jsonwebtoken';
+import { GoogleGenerativeAI } from '@google/generative-ai';
+
+dotenv.config();
+
+const app = express();
+app.use(cors());
+app.use(express.json());
+
+const pool = new Pool({
+  connectionString: process.env.DATABASE_URL,
+  ssl: { rejectUnauthorized: false },
+});
+
+const JWT_SECRET = process.env.JWT_SECRET || 'krikbuzz_secret_2026';
+const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY || '');
+const geminiModel = genAI.getGenerativeModel({ model: 'gemini-2.5-flash' });
+
+// --- Types ---
+interface AuthUser {
+  id: number;
+  email: string;
+  name: string;
+  role: 'fan' | 'admin';
+}
+
+interface AuthRequest extends Request {
+  user?: AuthUser;
+}
+
+interface TrackedSocket extends WebSocket {
+  matchId?: string;
+  replaying?: boolean;
+  liveBuffer?: any[];
+}
+
+// --- Auth Middleware ---
+const authenticate = (req: AuthRequest, res: Response, next: NextFunction) => {
+  const authHeader = req.headers.authorization;
+  if (!authHeader?.startsWith('Bearer ')) {
+    return res.status(401).json({ error: 'Unauthorized' });
+  }
+  try {
+    const token = authHeader.split(' ')[1];
+    if (!token) return res.status(401).json({ error: 'Invalid token' });
+    const payload = jwt.verify(token, JWT_SECRET);
+    if (
+      typeof payload !== 'object' ||
+      payload === null ||
+      typeof payload.id !== 'number' ||
+      typeof payload.email !== 'string' ||
+      typeof payload.name !== 'string' ||
+      (payload.role !== 'fan' && payload.role !== 'admin')
+    ) {
+      return res.status(401).json({ error: 'Invalid token' });
+    }
+    req.user = {
+      id: payload.id,
+      email: payload.email,
+      name: payload.name,
+      role: payload.role,
+    };
+    next();
+  } catch {
+    return res.status(401).json({ error: 'Invalid token' });
+  }
+};
+
+const requireAdmin = (req: AuthRequest, res: Response, next: NextFunction) => {
+  if (req.user?.role !== 'admin') {
+    return res.status(403).json({ error: 'Admin role required' });
+  }
+  next();
+};
+
+// --- Helper: Bucket & Scorecard ---
+const getBucketIndex = (runs: number): number => {
+  if (runs <= 5) return 0;
+  if (runs <= 10) return 1;
+  return 2;
+};
+
+const bucketNames = ['0-5', '6-10', '11+'];
+
+const formatOvers = (legalBalls: number): string => {
+  return `${Math.floor(legalBalls / 6)}.${legalBalls % 6}`;
+};
+
+// --- 1. Health Endpoint ---
+app.get('/api/health', (_req, res) => {
+  res.json({ status: 'ok' });
+});
+
+app.post('/api/auth/signup', async (req, res) => {
+  const { email, password, name } = req.body;
+  if (!email || !password || !name) {
+    return res.status(400).json({ error: 'email, password, and name required' });
+  }
+  try {
+    const hash = await bcrypt.hash(password, 10);
+    const role = email.toLowerCase().includes('admin') ? 'admin' : 'fan';
+    const result = await pool.query(
+      'INSERT INTO users (name, email, password_hash, role) VALUES ($1, $2, $3, $4) RETURNING id, email, name, role',
+      [name, email.toLowerCase(), hash, role]
+    );
+    const user = result.rows[0];
+    const token = jwt.sign(user, JWT_SECRET, { expiresIn: '7d' });
+    res.status(201).json({ token, user });
+  } catch (err: any) {
+    if (err.code === '23505') {
+      return res.status(409).json({ error: 'Email already exists' });
+    }
+    res.status(500).json({ error: 'Signup failed' });
+  }
+  });
+
+app.post('/api/auth/login', async (req, res) => {
+  const { email, password } = req.body;
+  if (!email || !password) {
+    return res.status(400).json({ error: 'email and password required' });
+  }
+  try {
+    const result = await pool.query('SELECT * FROM users WHERE email = $1', [email.toLowerCase()]);
+    const dbUser = result.rows[0];
+    if (!dbUser || !(await bcrypt.compare(password, dbUser.password_hash))) {
+      return res.status(401).json({ error: 'Invalid credentials' });
+    }
+    const user: AuthUser = { id: dbUser.id, email: dbUser.email, name: dbUser.name, role: dbUser.role };
+    const token = jwt.sign(user, JWT_SECRET, { expiresIn: '7d' });
+    res.json({ token, user });
+  } catch {
+    res.status(500).json({ error: 'Login failed' });
+  }
+});
+
+// --- 3. Matches & Balls Endpoints ---
+app.get('/api/matches', async (_req, res) => {
+  const result = await pool.query('SELECT * FROM matches ORDER BY id ASC');
+  const matches = result.rows.map((m) => ({
+    ...m,
+    overs: formatOvers(m.legal_balls),
+    runRate: m.legal_balls > 0 ? Number(((m.runs / m.legal_balls) * 6).toFixed(2)) : 0,
+  }));
+  res.json({ matches });
+});
+app.get('/api/matches/:id/balls', async (req, res) => {
+  const { id } = req.params;
+  const since = parseInt((req.query.since as string) || '0', 10) || 0;
+  const result = await pool.query(
+    'SELECT * FROM balls WHERE match_id = $1 AND seq > $2 ORDER BY seq ASC',
+    [id, since]
+  );
+  res.json({ balls: result.rows });
+});
+app.post('/api/matches/:id/predictions', authenticate, async (req: AuthRequest, res: Response) => {
+  const { id } = req.params;
+  const { innings, over, bucket } = req.body;
+  if (!['0-5', '6-10', '11+'].includes(bucket) || typeof innings !== 'number' || typeof over !== 'number') {
+    return res.status(400).json({ error: 'Valid innings, over, and bucket (0-5, 6-10, 11+) required' });
+  }
+  const matchRes = await pool.query('SELECT * FROM matches WHERE id = $1', [id]);
+  const match = matchRes.rows[0];
+  if (!match) return res.status(404).json({ error: 'Match not found' });
+
+  const currentOverStarted = Math.floor(match.legal_balls / 6) + 1;
+  if (match.innings > innings || (match.innings === innings && over <= currentOverStarted)) {
+    return res.status(400).json({ error: 'Predictions locked for current or past overs' });
+  }
+
+  try {
+    const ins = await pool.query(
+      'INSERT INTO predictions (user_id, match_id, innings, over_num, bucket) VALUES ($1, $2, $3, $4, $5) RETURNING *',
+      [req.user!.id, id, innings, over, bucket]
+    );
+    res.status(201).json({ prediction: ins.rows[0] });
+  } catch (err: any) {
+    if (err.code === '23505') {
+      return res.status(409).json({ error: 'Already predicted for this over' });
+    }
+    res.status(500).json({ error: 'Prediction failed' });
+  }
+});
+
+app.get('/api/matches/:id/leaderboard', async (req, res) => {
+  const { id } = req.params;
+  const result = await pool.query(
+    `SELECT u.id, u.name, COALESCE(SUM(p.points), 0)::int AS points, COUNT(p.id)::int AS predictions_count
+     FROM users u
+     LEFT JOIN predictions p ON u.id = p.user_id AND p.match_id = $1
+     GROUP BY u.id, u.name
+     ORDER BY points DESC, u.id ASC
+     LIMIT 25`,
+    [id]
+  );
+  res.json({ leaderboard: result.rows });
+});
+
+// --- 5. Fan Chat (Rate Limit + AI Moderation) ---
+const chatTimestamps = new Map<number, number[]>();
+const bannedWords = ['fuck', 'shit', 'bitch', 'asshole', 'bastard', 'idiot', 'stupid', 'mc', 'bc', 'chutiya', 'madarchod', 'behenchod'];
+
+app.get('/api/matches/:id/chat', async (req, res) => {
+  const result = await pool.query(
+    'SELECT * FROM chat_messages WHERE match_id = $1 ORDER BY id DESC LIMIT 50',
+    [req.params.id]
+  );
+  res.json({ messages: result.rows.reverse() });
+});
+
+app.post('/api/matches/:id/chat', authenticate, async (req: AuthRequest, res: Response) => {
+  const id = req.params.id;
+  if (typeof id !== 'string') return res.status(400).json({ error: 'Invalid match id' });
+  const { text } = req.body;
+  if (!text || typeof text !== 'string' || !text.trim()) {
+    return res.status(400).json({ error: 'Message text required' });
+  }
+  const now = Date.now();
+  const userId = req.user!.id;
+  const recent = (chatTimestamps.get(userId) || []).filter((t) => now - t < 10000);
+  if (recent.length >= 5) {
+    return res.status(429).json({ error: 'Rate limit exceeded: max 5 messages per 10 seconds' });
+  }
+
+  // Fast keyword check + AI moderation
+  const lower = text.toLowerCase();
+  if (bannedWords.some((w) => lower.includes(w))) {
+    return res.status(422).json({ error: 'Message blocked by moderation policy' });
+  }
+
+  try {
+    const modPrompt = `You are a strict sports chat moderator. Reply ONLY with "SAFE" or "UNSAFE". Mark UNSAFE if the message contains hate speech, slurs, harassment, threats, profanity, or spam.\nMessage: "${text.replace(/"/g, "'")}"`;
+    const modRes = await geminiModel.generateContent(modPrompt);
+    if (modRes.response.text().trim().toUpperCase().includes('UNSAFE')) {
+      return res.status(422).json({ error: 'Message blocked by AI moderation' });
+    }
+  } catch {
+    // Fallback to keyword filter if Gemini rate-limited
+  }
+  recent.push(now);
+  chatTimestamps.set(userId, recent);
+
+  const saved = await pool.query(
+    'INSERT INTO chat_messages (match_id, user_id, user_name, text) VALUES ($1, $2, $3, $4) RETURNING *',
+    [id, userId, req.user!.name, text.trim()]
+  );
+  const msg = saved.rows[0];
+  broadcastToMatch(id, { type: 'chat', message: msg });
+  res.status(201).json({ message: msg });
+});
+
+// --- 6. Grounded "Ask the Match" ---
+app.post('/api/matches/:id/ask', async (req, res) => {
+  const { id } = req.params;
+  const { question } = req.body;
+  if (!question) return res.status(400).json({ error: 'question required' });
+
+  const matchRes = await pool.query('SELECT * FROM matches WHERE id = $1', [id]);
+  const match = matchRes.rows[0];
+  if (!match) return res.status(404).json({ error: 'Match not found' });
+  const ballsRes = await pool.query(
+    'SELECT seq, innings, over_num, ball_in_over, batter, bowler, runs, extra_type, is_wicket, wicket_type, commentary FROM balls WHERE match_id = $1 ORDER BY seq ASC',
+    [id]
+  );
+  const balls = ballsRes.rows;
+
+  // Deterministic aggregation so LLM never hallucinates stats
+  const batterStats: Record<string, { runs: number; balls: number; fours: number; sixes: number; out: boolean }> = {};
+  const bowlerStats: Record<string, { runs: number; balls: number; wickets: number }> = {};
+
+  for (const b of balls) {
+    const batter = batterStats[b.batter] ?? (batterStats[b.batter] = { runs: 0, balls: 0, fours: 0, sixes: 0, out: false });
+    const bowler = bowlerStats[b.bowler] ?? (bowlerStats[b.bowler] = { runs: 0, balls: 0, wickets: 0 });
+
+    const isLegal = !b.extra_type || (b.extra_type !== 'wide' && b.extra_type !== 'noball');
+    if (b.extra_type !== 'wide') {
+      batter.runs += b.runs;
+      if (isLegal) batter.balls += 1;
+      if (b.runs === 4) batter.fours += 1;
+      if (b.runs === 6) batter.sixes += 1;
+    }
+    if (b.is_wicket) batter.out = true;
+
+    bowler.runs += b.runs;
+    if (isLegal) bowler.balls += 1;
+    if (b.is_wicket && b.wicket_type !== 'run out') bowler.wickets += 1;
+  }
+
+  const prompt = [
+    'Answer the fan question using only the verified match data below.',
+    'If the data does not contain the answer, say that it is unavailable.',
+    `Match: ${match.team1} vs ${match.team2}; innings ${match.innings}; score ${match.runs}/${match.wickets ?? 'unknown'} in ${formatOvers(match.legal_balls)} overs.`,
+    `Batter statistics: ${JSON.stringify(batterStats)}`,
+    `Bowler statistics: ${JSON.stringify(bowlerStats)}`,
+    `Question: ${question}`,
+  ].join('\n');
+
+  try {
+    const answerRes = await geminiModel.generateContent(prompt);
+    res.json({ answer: answerRes.response.text().trim() });
+  } catch {
+    res.status(503).json({ error: 'Could not generate an answer right now' });
+  }
+});
+
+// --- 7. Admin ball entry ---
+app.post('/api/matches/:id/balls', authenticate, requireAdmin, async (req: AuthRequest, res: Response) => {
+  const id = req.params.id;
+  if (typeof id !== 'string') return res.status(400).json({ error: 'Invalid match id' });
+  const { innings, over_num, batter, bowler, runs, extra_type, is_wicket, wicket_type, commentary } = req.body;
+
+  if (
+    typeof innings !== 'number' ||
+    typeof over_num !== 'number' ||
+    typeof batter !== 'string' ||
+    typeof bowler !== 'string' ||
+    typeof runs !== 'number' ||
+    !Number.isInteger(innings) ||
+    !Number.isInteger(over_num) ||
+    !Number.isInteger(runs) ||
+    runs < 0 ||
+    (extra_type !== undefined && extra_type !== null && typeof extra_type !== 'string') ||
+    (is_wicket !== undefined && typeof is_wicket !== 'boolean')
+  ) {
+    return res.status(400).json({ error: 'Invalid ball details' });
+  }
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const matchRes = await client.query('SELECT * FROM matches WHERE id = $1 FOR UPDATE', [id]);
+    const match = matchRes.rows[0];
+    if (!match) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ error: 'Match not found' });
+    }
+
+    const seqRes = await client.query<{ max_seq: number }>(
+      'SELECT COALESCE(MAX(seq), 0)::int AS max_seq FROM balls WHERE match_id = $1',
+      [id]
+    );
+    const seqRow = seqRes.rows[0];
+    if (!seqRow) throw new Error('Sequence query returned no result');
+
+    const overBalls = await client.query<{ total: number }>(
+      'SELECT COUNT(*)::int AS total FROM balls WHERE match_id = $1 AND innings = $2 AND over_num = $3',
+      [id, innings, over_num]
+    );
+    const overRow = overBalls.rows[0];
+    if (!overRow) throw new Error('Over ball count query returned no result');
+
+    const ballInOver = overRow.total + 1;
+    const legalBall = !extra_type || (extra_type !== 'wide' && extra_type !== 'noball');
+    const savedBall = await client.query(
+      `INSERT INTO balls
+        (match_id, seq, innings, over_num, ball_in_over, batter, bowler, runs, extra_type, is_wicket, wicket_type, commentary)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+       RETURNING *`,
+      [
+        id,
+        seqRow.max_seq + 1,
+        innings,
+        over_num,
+        ballInOver,
+        batter,
+        bowler,
+        runs,
+        extra_type || null,
+        is_wicket || false,
+        wicket_type || null,
+        commentary || null,
+      ]
+    );
+    const ball = savedBall.rows[0];
+    if (!ball) throw new Error('Ball insert returned no row');
+
+    await client.query(
+      'UPDATE matches SET runs = runs + $2, legal_balls = legal_balls + $3, innings = $4 WHERE id = $1',
+      [id, runs, legalBall ? 1 : 0, innings]
+    );
+    await client.query('COMMIT');
+
+    broadcastToMatch(id, { type: 'ball', ball });
+    res.status(201).json({ ball });
+  } catch (error) {
+    await client.query('ROLLBACK');
+    console.error('Failed to save ball', error);
+    res.status(500).json({ error: 'Ball could not be saved' });
+  } finally {
+    client.release();
+  }
+});
+
+// --- 8. Live match updates ---
+const server = http.createServer(app);
+const wss = new WebSocketServer({ server });
+
+const broadcastToMatch = (matchId: string, message: Record<string, unknown>) => {
+  const payload = JSON.stringify(message);
+  for (const socket of wss.clients) {
+    const ws = socket as TrackedSocket;
+    if (ws.readyState !== WebSocket.OPEN || ws.matchId !== matchId) continue;
+    if (ws.replaying) {
+      ws.liveBuffer?.push(message);
+    } else {
+      ws.send(payload);
+    }
+  }
+};
+
+wss.on('connection', (socket, request) => {
+  const ws = socket as TrackedSocket;
+  const requestUrl = new URL(request.url || '/', `http://${request.headers.host || 'localhost'}`);
+  const matchId = requestUrl.searchParams.get('matchId');
+  const sinceValue = Number(requestUrl.searchParams.get('since') || 0);
+  const since = Number.isInteger(sinceValue) && sinceValue >= 0 ? sinceValue : 0;
+  if (!matchId) {
+    ws.close(1008, 'matchId is required');
+    return;
+  }
+
+  ws.matchId = matchId;
+  ws.replaying = true;
+  ws.liveBuffer = [];
+
+  void (async () => {
+    try {
+      const replay = await pool.query(
+        'SELECT * FROM balls WHERE match_id = $1 AND seq > $2 ORDER BY seq ASC',
+        [matchId, since]
+      );
+      for (const ball of replay.rows) {
+        if (ws.readyState !== WebSocket.OPEN) return;
+        ws.send(JSON.stringify({ type: 'ball', ball }));
+      }
+      if (ws.readyState !== WebSocket.OPEN) return;
+      ws.send(JSON.stringify({ type: 'replay_complete' }));
+      ws.replaying = false;
+      for (const message of ws.liveBuffer || []) {
+        if (ws.readyState !== WebSocket.OPEN) return;
+        ws.send(JSON.stringify(message));
+      }
+      ws.liveBuffer = [];
+    } catch (error) {
+      console.error('Failed to replay match updates', error);
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'error', message: 'Could not load match updates' }));
+        ws.close(1011, 'Could not load match updates');
+      }
+    }
+  })();
+});
+
+const port = Number(process.env.PORT) || 3001;
+server.listen(port, () => {
+  console.log(`Krikbuzz server listening on port ${port}`);
+});
