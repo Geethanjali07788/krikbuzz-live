@@ -93,6 +93,45 @@ const formatOvers = (legalBalls: number): string => {
   return `${Math.floor(legalBalls / 6)}.${legalBalls % 6}`;
 };
 
+interface DemoDelivery {
+  batter: string;
+  bowler: string;
+  runs: number;
+  extra_type: string | null;
+  is_wicket: boolean;
+  wicket_type: string | null;
+  commentary: string;
+}
+
+const demoDeliveries: DemoDelivery[] = [
+  { batter: 'A. Sharma', bowler: 'J. Hazlewood', runs: 1, extra_type: null, is_wicket: false, wicket_type: null, commentary: 'Worked into the leg side for a quick single.' },
+  { batter: 'R. Gaikwad', bowler: 'J. Hazlewood', runs: 0, extra_type: null, is_wicket: false, wicket_type: null, commentary: 'A good length delivery, defended back to the bowler.' },
+  { batter: 'R. Gaikwad', bowler: 'J. Hazlewood', runs: 4, extra_type: null, is_wicket: false, wicket_type: null, commentary: 'Cracked through the covers for four!' },
+  { batter: 'A. Sharma', bowler: 'P. Cummins', runs: 1, extra_type: null, is_wicket: false, wicket_type: null, commentary: 'Dropped into the gap and they hurry through for one.' },
+  { batter: 'A. Sharma', bowler: 'P. Cummins', runs: 1, extra_type: 'wide', is_wicket: false, wicket_type: null, commentary: 'A little too wide outside off; called wide.' },
+  { batter: 'R. Gaikwad', bowler: 'P. Cummins', runs: 6, extra_type: null, is_wicket: false, wicket_type: null, commentary: 'Picked up over deep midwicket for six!' },
+  { batter: 'A. Sharma', bowler: 'A. Zampa', runs: 0, extra_type: null, is_wicket: true, wicket_type: 'bowled', commentary: 'Bowled him! The stumps are disturbed.' },
+];
+
+const toMatchPayload = (row: Record<string, unknown>) => {
+  const runs = Number(row.runs) || 0;
+  const wickets = Number(row.wickets) || 0;
+  const legalBalls = Number(row.legal_balls) || 0;
+
+  return {
+    ...row,
+    id: String(row.id),
+    team_a: String(row.team_a ?? row.team1 ?? 'Home'),
+    team_b: String(row.team_b ?? row.team2 ?? 'Away'),
+    runs,
+    wickets,
+    legal_balls: legalBalls,
+    overs: formatOvers(legalBalls),
+    runRate: legalBalls > 0 ? Number(((runs / legalBalls) * 6).toFixed(2)) : 0,
+    target: row.target ?? null,
+  };
+};
+
 // --- 1. Health Endpoint ---
 app.get('/api/health', (_req, res) => {
   res.json({ status: 'ok' });
@@ -143,11 +182,7 @@ app.post('/api/auth/login', async (req, res) => {
 // --- 3. Matches & Balls Endpoints ---
 app.get('/api/matches', async (_req, res) => {
   const result = await pool.query('SELECT * FROM matches ORDER BY id ASC');
-  const matches = result.rows.map((m) => ({
-    ...m,
-    overs: formatOvers(m.legal_balls),
-    runRate: m.legal_balls > 0 ? Number(((m.runs / m.legal_balls) * 6).toFixed(2)) : 0,
-  }));
+  const matches = result.rows.map((match) => toMatchPayload(match));
   res.json({ matches });
 });
 app.get('/api/matches/:id/balls', async (req, res) => {
@@ -380,13 +415,16 @@ app.post('/api/matches/:id/balls', authenticate, requireAdmin, async (req: AuthR
     const ball = savedBall.rows[0];
     if (!ball) throw new Error('Ball insert returned no row');
 
-    await client.query(
-      'UPDATE matches SET runs = runs + $2, legal_balls = legal_balls + $3, innings = $4 WHERE id = $1',
-      [id, runs, legalBall ? 1 : 0, innings]
+    const updatedMatch = await client.query(
+      'UPDATE matches SET runs = runs + $2, wickets = wickets + $3, legal_balls = legal_balls + $4, innings = $5 WHERE id = $1 RETURNING *',
+      [id, runs, is_wicket ? 1 : 0, legalBall ? 1 : 0, innings]
     );
+    const matchRow = updatedMatch.rows[0];
+    if (!matchRow) throw new Error('Match update returned no row');
     await client.query('COMMIT');
 
     broadcastToMatch(id, { type: 'ball', ball });
+    broadcastToMatch(id, { type: 'score', match: toMatchPayload(matchRow) });
     res.status(201).json({ ball });
   } catch (error) {
     await client.query('ROLLBACK');
@@ -398,6 +436,7 @@ app.post('/api/matches/:id/balls', authenticate, requireAdmin, async (req: AuthR
 });
 
 // --- 8. Live match updates ---
+const port = Number(process.env.PORT) || 4000;
 const server = http.createServer(app);
 const wss = new WebSocketServer({ server });
 
@@ -447,6 +486,12 @@ wss.on('connection', (socket, request) => {
         ws.send(JSON.stringify(message));
       }
       ws.liveBuffer = [];
+
+      const matchResult = await pool.query('SELECT * FROM matches WHERE id = $1', [matchId]);
+      const match = matchResult.rows[0];
+      if (match && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'score', match: toMatchPayload(match) }));
+      }
     } catch (error) {
       console.error('Failed to replay match updates', error);
       if (ws.readyState === WebSocket.OPEN) {
@@ -457,7 +502,105 @@ wss.on('connection', (socket, request) => {
   })();
 });
 
-const port = Number(process.env.PORT) || 3001;
-server.listen(port, () => {
-  console.log(`Krikbuzz server listening on port ${port}`);
-});
+const appendDemoDelivery = async () => {
+  const client = await pool.connect();
+  let transactionOpen = false;
+  try {
+    await client.query('BEGIN');
+    transactionOpen = true;
+    const matchRes = await client.query('SELECT * FROM matches WHERE id = $1 FOR UPDATE', ['demo']);
+    const match = matchRes.rows[0];
+    if (!match) throw new Error('Demo match was not initialized');
+
+    const seqRes = await client.query(
+      'SELECT COALESCE(MAX(seq), 0)::int AS max_seq FROM balls WHERE match_id = $1',
+      ['demo']
+    );
+    const seqRow = seqRes.rows[0];
+    if (!seqRow) throw new Error('Demo sequence query returned no result');
+
+    const delivery = demoDeliveries[seqRow.max_seq % demoDeliveries.length];
+    if (!delivery) throw new Error('No demo delivery is configured');
+    const legalBalls = Number(match.legal_balls) || 0;
+    const legalBall = !delivery.extra_type || (delivery.extra_type !== 'wide' && delivery.extra_type !== 'noball');
+    const savedBall = await client.query(
+      `INSERT INTO balls
+        (match_id, seq, innings, over_num, ball_in_over, batter, bowler, runs, extra_type, is_wicket, wicket_type, commentary)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+       RETURNING *`,
+      [
+        'demo',
+        seqRow.max_seq + 1,
+        Number(match.innings) || 1,
+        Math.floor(legalBalls / 6) + 1,
+        (legalBalls % 6) + 1,
+        delivery.batter,
+        delivery.bowler,
+        delivery.runs,
+        delivery.extra_type,
+        delivery.is_wicket,
+        delivery.wicket_type,
+        delivery.commentary,
+      ]
+    );
+    const ball = savedBall.rows[0];
+    if (!ball) throw new Error('Demo ball insert returned no row');
+
+    const updatedMatch = await client.query(
+      'UPDATE matches SET runs = runs + $2, wickets = wickets + $3, legal_balls = legal_balls + $4 WHERE id = $1 RETURNING *',
+      ['demo', delivery.runs, delivery.is_wicket ? 1 : 0, legalBall ? 1 : 0]
+    );
+    const matchRow = updatedMatch.rows[0];
+    if (!matchRow) throw new Error('Demo match update returned no row');
+
+    await client.query('COMMIT');
+    transactionOpen = false;
+    broadcastToMatch('demo', { type: 'ball', ball });
+    broadcastToMatch('demo', { type: 'score', match: toMatchPayload(matchRow) });
+  } catch (error) {
+    if (transactionOpen) {
+      try {
+        await client.query('ROLLBACK');
+      } catch (rollbackError) {
+        console.error('Failed to roll back demo delivery', rollbackError);
+      }
+    }
+    throw error;
+  } finally {
+    client.release();
+  }
+};
+
+const ensureDemoMatch = async () => {
+  await pool.query(
+    `INSERT INTO matches (id, title, team_a, team_b, status, innings, runs, wickets, legal_balls, target)
+     VALUES ('demo', 'India vs Australia - Live T20', 'IND', 'AUS', 'live', 1, 0, 0, 0, NULL)
+     ON CONFLICT (id) DO NOTHING`
+  );
+};
+
+let demoTickInProgress = false;
+const startDemoTicker = () => {
+  const timer = setInterval(() => {
+    if (demoTickInProgress) return;
+    demoTickInProgress = true;
+    void appendDemoDelivery()
+      .catch((error) => console.error('Demo delivery failed', error))
+      .finally(() => {
+        demoTickInProgress = false;
+      });
+  }, 3000);
+  timer.unref();
+};
+
+void ensureDemoMatch()
+  .then(() => {
+    server.listen(port, () => {
+      console.log(`Krikbuzz server listening on port ${port}`);
+      startDemoTicker();
+    });
+  })
+  .catch((error) => {
+    console.error('Failed to initialize the demo match', error);
+    process.exitCode = 1;
+  });
