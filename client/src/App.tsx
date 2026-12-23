@@ -31,8 +31,8 @@ import {
 const MATCH_ID = 'demo'
 const CACHE_KEY = `krikbuzz:${MATCH_ID}:cache-v1`
 const AUTH_KEY = 'krikbuzz:auth-v1'
-const API_BASE = import.meta.env.VITE_API_URL || 'https://krikbuzz-live-f1g1.onrender.com';
-const WS_BASE = API_BASE.replace(/^http/, 'ws');
+const API_BASE = 'https://krikbuzz-live-f1g1.onrender.com';
+const WS_BASE = 'wss://krikbuzz-live-f1g1.onrender.com';
 
 type TabId = 'live' | 'predict' | 'chat' | 'ask'
 type ConnectionState = 'connecting' | 'live' | 'offline' | 'disconnected'

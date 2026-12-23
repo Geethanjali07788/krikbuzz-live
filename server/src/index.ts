@@ -1,5 +1,6 @@
 import express, { Request, Response, NextFunction } from 'express';
 import http from 'http';
+import path from 'path';
 import { WebSocketServer, WebSocket } from 'ws';
 import { Pool } from 'pg';
 import cors from 'cors';
@@ -11,7 +12,7 @@ import { GoogleGenerativeAI } from '@google/generative-ai';
 dotenv.config();
 
 const app = express();
-app.use(cors());
+app.use(cors({ origin: '*' }));
 app.use(express.json());
 
 const pool = new Pool({
@@ -666,6 +667,16 @@ let demoPaused = false;
 app.post('/api/matches/:id/simulate', authenticate, requireAdmin, (_req: AuthRequest, res: Response) => {
   demoPaused = !demoPaused;
   res.json({ status: 'ok', paused: demoPaused });
+});
+
+const clientDistPath = path.resolve(__dirname, '../../client/dist');
+app.use(express.static(clientDistPath));
+app.get('/{*splat}', (req, res, next) => {
+  if (req.path === '/api' || req.path.startsWith('/api/')) {
+    next();
+    return;
+  }
+  res.sendFile(path.join(clientDistPath, 'index.html'));
 });
 
 const startDemoTicker = () => {
