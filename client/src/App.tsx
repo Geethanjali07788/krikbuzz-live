@@ -31,13 +31,8 @@ import {
 const MATCH_ID = 'demo'
 const CACHE_KEY = `krikbuzz:${MATCH_ID}:cache-v1`
 const AUTH_KEY = 'krikbuzz:auth-v1'
-const API_BASE_URL = (import.meta.env.VITE_API_URL || 'http://localhost:4000').replace(/\/+$/, '')
-
-function createWebSocketUrl(): URL {
-  const url = new URL('/ws', API_BASE_URL)
-  url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
-  return url
-}
+const API_BASE = import.meta.env.VITE_API_URL || 'https://krikbuzz-live-f1g1.onrender.com';
+const WS_BASE = API_BASE.replace(/^http/, 'ws');
 
 type TabId = 'live' | 'predict' | 'chat' | 'ask'
 type ConnectionState = 'connecting' | 'live' | 'offline' | 'disconnected'
@@ -174,7 +169,7 @@ async function apiRequest<T>(
   }
   if (token) headers.set('Authorization', `Bearer ${token}`)
 
-  const response = await fetch(`${API_BASE_URL}${path}`, { ...options, headers })
+  const response = await fetch(`${API_BASE}${path}`, { ...options, headers })
   let payload: unknown
   try {
     payload = await response.json()
@@ -489,10 +484,7 @@ function App() {
       if (stopped || !navigator.onLine) {
         return
       }
-      const socketUrl = createWebSocketUrl()
-      socketUrl.searchParams.set('matchId', MATCH_ID)
-      socketUrl.searchParams.set('since', String(lastSequence.current))
-      socket = new WebSocket(socketUrl)
+      socket = new WebSocket(`${WS_BASE}/ws?matchId=${MATCH_ID}&since=${lastSequence.current}`)
 
       socket.onopen = () => {
         setConnection('live')
