@@ -31,7 +31,13 @@ import {
 const MATCH_ID = 'demo'
 const CACHE_KEY = `krikbuzz:${MATCH_ID}:cache-v1`
 const AUTH_KEY = 'krikbuzz:auth-v1'
-const API_BASE = (import.meta.env.VITE_API_URL || 'http://localhost:4000').replace(/\/+$/, '')
+const API_BASE_URL = (import.meta.env.VITE_API_URL || 'http://localhost:4000').replace(/\/+$/, '')
+
+function createWebSocketUrl(): URL {
+  const url = new URL('/ws', API_BASE_URL)
+  url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
+  return url
+}
 
 type TabId = 'live' | 'predict' | 'chat' | 'ask'
 type ConnectionState = 'connecting' | 'live' | 'offline' | 'disconnected'
@@ -168,7 +174,7 @@ async function apiRequest<T>(
   }
   if (token) headers.set('Authorization', `Bearer ${token}`)
 
-  const response = await fetch(`${API_BASE}${path}`, { ...options, headers })
+  const response = await fetch(`${API_BASE_URL}${path}`, { ...options, headers })
   let payload: unknown
   try {
     payload = await response.json()
@@ -483,8 +489,7 @@ function App() {
       if (stopped || !navigator.onLine) {
         return
       }
-      const socketUrl = new URL('/ws', API_BASE)
-      socketUrl.protocol = socketUrl.protocol === 'https:' ? 'wss:' : 'ws:'
+      const socketUrl = createWebSocketUrl()
       socketUrl.searchParams.set('matchId', MATCH_ID)
       socketUrl.searchParams.set('since', String(lastSequence.current))
       socket = new WebSocket(socketUrl)
@@ -761,11 +766,11 @@ function App() {
     setAskAnswer('')
     setAskLoading(true)
     try {
-      const response = await apiRequest<{ answer?: string }>(`/api/matches/${MATCH_ID}/ask`, {
+      const response = await apiRequest<{ answer: string }>(`/api/matches/${MATCH_ID}/ask`, {
         method: 'POST',
         body: JSON.stringify({ question }),
       })
-      setAskAnswer(response.answer || 'No answer was returned. Please try another question.')
+      setAskAnswer(response.answer)
     } catch (error) {
       setAskError(getErrorMessage(error))
     } finally {
@@ -925,6 +930,16 @@ function App() {
           </div>
         </div>
       </header>
+
+      {!isOnline && (
+        <div
+          className="border-b border-amber-300 bg-amber-100 px-4 py-2 text-center text-sm font-bold text-amber-950"
+          role="status"
+          aria-live="polite"
+        >
+          Offline Mode — showing saved match data when available.
+        </div>
+      )}
 
       <main id="main" className="mx-auto max-w-6xl px-4 pb-8 pt-5 sm:px-6 sm:pt-8 lg:px-8">
         {(notificationError || cacheWarning || loadError) && (

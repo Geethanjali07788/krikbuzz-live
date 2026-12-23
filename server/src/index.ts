@@ -264,8 +264,7 @@ app.post('/api/matches/:id/chat', authenticate, async (req: AuthRequest, res: Re
   }
 
   // Fast keyword check + AI moderation
-  const lower = text.toLowerCase();
-  if (bannedWords.some((w) => lower.includes(w))) {
+  if (bannedWords.some((word) => new RegExp('\\b' + word + '\\b', 'i').test(text))) {
     return res.status(422).json({ error: 'Message blocked by moderation policy' });
   }
 
@@ -293,7 +292,7 @@ app.post('/api/matches/:id/chat', authenticate, async (req: AuthRequest, res: Re
 // --- 6. Grounded "Ask the Match" ---
 app.post('/api/matches/:id/ask', async (req, res) => {
   const { id } = req.params;
-  const { question } = req.body;
+  const question = typeof req.body?.question === 'string' ? req.body.question.trim() : '';
   if (!question) return res.status(400).json({ error: 'question required' });
 
   const matchRes = await pool.query('SELECT * FROM matches WHERE id = $1', [id]);
@@ -327,6 +326,87 @@ app.post('/api/matches/:id/ask', async (req, res) => {
     if (b.is_wicket && b.wicket_type !== 'run out') bowler.wickets += 1;
   }
 
+  const fallbackAnswer = (): string => {
+    const unavailable = "I don't have enough match data to answer that.";
+    const normalizedQuestion = question.toLowerCase();
+    const matchRuns = Number(match.runs) || 0;
+    const matchWickets = Number(match.wickets) || 0;
+    const legalBalls = Math.max(0, Math.floor(Number(match.legal_balls) || 0));
+    const overs = formatOvers(legalBalls);
+    const runRate = legalBalls > 0 ? (matchRuns * 6) / legalBalls : null;
+
+    const leadingBatter = Object.entries(batterStats)
+      .sort((a, b) => b[1].runs - a[1].runs || a[0].localeCompare(b[0]))[0];
+    const leadingBowler = Object.entries(bowlerStats)
+      .sort((a, b) => b[1].wickets - a[1].wickets || a[0].localeCompare(b[0]))[0];
+    const asksTopScorer = /\b(?:top|leading|highest)\s+scorer\b|\bmost runs\b|\bwho scored (?:the )?most\b|\bwho(?:'s| is) leading the scor(?:e|ing)\b/.test(normalizedQuestion);
+    const asksTopWicketTaker = /\b(?:top|leading|highest|most)\s+(?:wicket[- ]?)?taker\b|\bmost wickets?\b|\bwho(?:'s| is) taking (?:the )?most wickets?\b|\bbest bowler\b/.test(normalizedQuestion);
+
+    if (asksTopScorer) {
+      return leadingBatter
+        ? `${leadingBatter[0]} is the top scorer with ${leadingBatter[1].runs} runs.`
+        : unavailable;
+    }
+
+    if (asksTopWicketTaker) {
+      return leadingBowler
+        ? `${leadingBowler[0]} is the leading wicket-taker with ${leadingBowler[1].wickets} wickets.`
+        : unavailable;
+    }
+
+    const matchingBatter = Object.entries(batterStats)
+      .find(([name]) => normalizedQuestion.includes(name.toLowerCase()));
+    const matchingBowler = Object.entries(bowlerStats)
+      .find(([name]) => normalizedQuestion.includes(name.toLowerCase()));
+    const asksBowling = /\b(?:bowler|bowling|wickets?|economy|conceded)\b/.test(normalizedQuestion);
+    const asksBatting = /\b(?:batter|batsman|batting|runs?|strike rate|fours|sixes)\b/.test(normalizedQuestion);
+
+    const describeBatter = ([name, stats]: [string, typeof batterStats[string]]) => {
+      const strikeRate = stats.balls > 0 ? `, strike rate ${(stats.runs * 100 / stats.balls).toFixed(2)}` : '';
+      return `${name} has scored ${stats.runs} runs from ${stats.balls} balls${strikeRate}, with ${stats.fours} fours and ${stats.sixes} sixes.`;
+    };
+    const describeBowler = ([name, stats]: [string, typeof bowlerStats[string]]) => {
+      const economy = stats.balls > 0 ? `, economy ${(stats.runs * 6 / stats.balls).toFixed(2)}` : '';
+      return `${name} has taken ${stats.wickets} wickets and conceded ${stats.runs} runs in ${formatOvers(stats.balls)} overs${economy}.`;
+    };
+
+    if (matchingBatter || matchingBowler) {
+      if (asksBowling && matchingBowler) return describeBowler(matchingBowler);
+      if (asksBatting && matchingBatter) return describeBatter(matchingBatter);
+      if (matchingBatter && matchingBowler) {
+        return `${describeBatter(matchingBatter)} ${describeBowler(matchingBowler)}`;
+      }
+      if (matchingBatter) return describeBatter(matchingBatter);
+      if (matchingBowler) return describeBowler(matchingBowler);
+    }
+
+    const rateTarget = normalizedQuestion.match(/\b([a-z][\w.'-]*)['’]s\s+(?:run[\s-]?rate|scoring rate)\b|\b(?:run[\s-]?rate|scoring rate)\s+(?:of|for)\s+(?:the\s+)?([a-z][\w.'-]*)/);
+    if (/\brun[\s-]?rate\b|\bscoring rate\b/.test(normalizedQuestion)) {
+      const target = rateTarget?.[1] || rateTarget?.[2];
+      const teamNames = [match.team_a, match.team_b, match.team1, match.team2]
+        .filter((name): name is string => typeof name === 'string')
+        .map((name) => name.toLowerCase());
+      if (target && !['match', 'team', 'innings'].includes(target) && !teamNames.includes(target)) {
+        return unavailable;
+      }
+      return runRate === null ? unavailable : `The current run rate is ${runRate.toFixed(2)} runs per over.`;
+    }
+
+    if (/\b(current|team|match)\s+(?:score|total)\b|\bwhat(?:'s| is)\s+(?:the\s+)?(?:score|total)\b|\bscore\s+(?:right now|now|currently)\b|^(?:score|scoreboard)[?.!]*$/.test(normalizedQuestion)) {
+      const rateText = runRate === null ? '' : ` The run rate is ${runRate.toFixed(2)} runs per over.`
+      return `The current score is ${matchRuns}/${matchWickets} in ${overs} overs.${rateText}`
+    }
+
+    if (/\bhow (?:is|are) (?:the )?bowler\b|\b(?:bowler|bowling) stats\b|\bbowling performance\b/.test(normalizedQuestion) && leadingBowler) {
+      return describeBowler(leadingBowler);
+    }
+    if (/\bhow (?:is|are) (?:the )?(?:batter|batsman)\b|\b(?:batter|batsman|batting) stats\b|\bbatting performance\b/.test(normalizedQuestion) && leadingBatter) {
+      return describeBatter(leadingBatter);
+    }
+
+    return unavailable;
+  };
+
   const prompt = [
     'Answer the fan question using only the verified match data below.',
     'If the data does not contain the answer, say that it is unavailable.',
@@ -338,9 +418,10 @@ app.post('/api/matches/:id/ask', async (req, res) => {
 
   try {
     const answerRes = await geminiModel.generateContent(prompt);
-    res.json({ answer: answerRes.response.text().trim() });
+    const answer = answerRes.response.text().trim();
+    res.json({ answer: answer || fallbackAnswer() });
   } catch {
-    res.status(503).json({ error: 'Could not generate an answer right now' });
+    res.json({ answer: fallbackAnswer() });
   }
 });
 
@@ -580,9 +661,16 @@ const ensureDemoMatch = async () => {
 };
 
 let demoTickInProgress = false;
+let demoPaused = false;
+
+app.post('/api/matches/:id/simulate', authenticate, requireAdmin, (_req: AuthRequest, res: Response) => {
+  demoPaused = !demoPaused;
+  res.json({ status: 'ok', paused: demoPaused });
+});
+
 const startDemoTicker = () => {
   const timer = setInterval(() => {
-    if (demoTickInProgress) return;
+    if (demoPaused || demoTickInProgress) return;
     demoTickInProgress = true;
     void appendDemoDelivery()
       .catch((error) => console.error('Demo delivery failed', error))
