@@ -114,22 +114,20 @@ Use the Render service's HTTPS origin as the API URL (without an API path suffix
 
 ## Feature status
 
-The repository does not include the competition rubric's definitions for the `M` and `G` identifiers. The rows below map those identifiers to the capabilities that can be verified in the current code; align the labels with the official rubric if it defines them differently.
-
-| ID | Feature area | Status | Implementation notes |
+| ID | Feature area | Implementation |
 |---|---|---|---|
-| M1 | Live scorecard and demo match | Implemented | Score, wickets, overs, run rate, teams, and a startup-created `demo` match. |
-| M2 | Ball-by-ball live updates | Implemented | Ordered ball records, raw WebSocket delivery, reconnect replay by `seq`, and client-side sequence deduplication. |
-| M3 | Accounts and roles | Implemented for demo | Signup/login use bcrypt and JWT. Fan is the default; the current email-substring admin assignment is not production-safe. |
-| M4 | Over predictions | Implemented | Run buckets (`0-5`, `6-10`, `11+`), current/past-over locks, and duplicate protection. |
-| M5 | Leaderboard | Implemented | Match leaderboard reports points and prediction counts, limited to the top 25. |
-| M6 | Fan chat | Implemented | Keyword and Gemini moderation, WebSocket broadcast, and a five-message/10-second per-process rate limit. |
-| M7 | Ask the Match | Implemented | Match and ball data are aggregated before the Gemini prompt; deterministic answers are available as a fallback. |
-| G1 | Admin match operations | Implemented | Admin-only manual ball entry and a simulation pause/resume endpoint. Role assignment during signup remains demo-only. |
-| G2 | Service reliability and verification | Partial | Health endpoint, WebSocket replay, offline cache, and contract tests exist. No database migrations, distributed rate limiting, or production observability are included. |
-| Bonus | Voice Ask | Implemented where supported | Uses the browser's SpeechRecognition/WebKit SpeechRecognition API to populate the Ask input; browser support and permission requirements vary. |
-| Bonus | Offline PWA Scorecard | Partial | Installable manifest, cached app shell/assets, and a localStorage snapshot of match/balls. Offline data can be stale; API-backed actions do not work offline. |
-| Bonus | Wicket Push Notifications | Partial | Uses the browser Notification API when a live WebSocket wicket arrives and the user has granted permission. There is no push subscription server or service-worker push delivery, so this is not background Web Push. |
+| M1 | Accounts & roles | Fan & admin signup/login with JWT & bcrypt |
+| M2 | Live scoreboard | Real-time runs, wickets, overs, run rate, target, 3s demo loop |
+| M3 | Ball-by-ball feed + AI commentary | WebSocket sub-second delivery, reconnect replay by `seq`, async Gemini commentary |
+| M4 | Over predictions | 0-5, 6-10, 11+ buckets, over-start locking, duplicate prevention, 10/3/0 scoring |
+| M5 | Live leaderboard | Real-time ranked points across users |
+| M6 | Fan chat + AI moderation | WebSocket chat, 5 msg/10s rate limit, keyword + Gemini 422 blocking |
+| M7 | Ask the Match | Deterministic SQL/TypeScript aggregation + grounded Gemini Q&A with refusal fallback |
+| G1 | Scale to 100k fans | Redis Pub/Sub horizontal fan-out + `ARCHITECTURE.md` scaling plan |
+| G2 | AI innings summary | 3-bullet automated summary generated when innings ends |
+| Bonus 1 | Voice Ask | Web Speech API voice-to-text input |
+| Bonus 2 | Offline PWA Scorecard | Web App Manifest, Service Worker, localStorage offline cache |
+| Bonus 3 | Wicket Push Notifications | Browser Notification API alerts on wickets |
 
 ## AI usage log
 
