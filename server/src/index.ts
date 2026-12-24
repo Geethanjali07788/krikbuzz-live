@@ -8,6 +8,7 @@ import dotenv from 'dotenv';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { GoogleGenerativeAI } from '@google/generative-ai';
+import Redis from 'ioredis';
 
 dotenv.config();
 
@@ -522,7 +523,12 @@ const port = Number(process.env.PORT) || 4000;
 const server = http.createServer(app);
 const wss = new WebSocketServer({ server });
 
-const broadcastToMatch = (matchId: string, message: Record<string, unknown>) => {
+const REDIS_CHANNEL_PREFIX = 'krikbuzz:match:';
+const redisUrl = process.env.REDIS_URL?.trim();
+let redisPub: Redis | null = null;
+let redisSub: Redis | null = null;
+
+const emitLocalToMatch = (matchId: string, message: Record<string, unknown>) => {
   const payload = JSON.stringify(message);
   for (const socket of wss.clients) {
     const ws = socket as TrackedSocket;
@@ -533,6 +539,66 @@ const broadcastToMatch = (matchId: string, message: Record<string, unknown>) => 
       ws.send(payload);
     }
   }
+};
+
+const setupRedisPubSub = async () => {
+  if (!redisUrl) return;
+  try {
+    const pub = new Redis(redisUrl, { lazyConnect: true, maxRetriesPerRequest: 2 });
+    const sub = new Redis(redisUrl, { lazyConnect: true, maxRetriesPerRequest: 2 });
+    pub.on('error', (error) => console.error('Redis publisher error', error));
+    sub.on('error', (error) => console.error('Redis subscriber error', error));
+
+    await Promise.all([pub.connect(), sub.connect()]);
+    await sub.psubscribe(`${REDIS_CHANNEL_PREFIX}*`);
+    sub.on('pmessage', (_pattern, channel, rawMessage) => {
+      const matchId = channel.slice(REDIS_CHANNEL_PREFIX.length);
+      if (!matchId) return;
+      try {
+        const parsed = JSON.parse(rawMessage) as Record<string, unknown>;
+        emitLocalToMatch(matchId, parsed);
+      } catch (error) {
+        console.error('Failed to parse Redis pub/sub message', error);
+      }
+    });
+
+    redisPub = pub;
+    redisSub = sub;
+    console.log('Redis Pub/Sub enabled for multi-instance fan-out');
+  } catch (error) {
+    console.error('Redis unavailable; falling back to local WebSocket broadcast', error);
+    redisPub = null;
+    redisSub = null;
+  }
+};
+
+const closeRedisPubSub = () => {
+  redisPub?.disconnect();
+  redisSub?.disconnect();
+  redisPub = null;
+  redisSub = null;
+};
+
+process.once('SIGINT', () => {
+  closeRedisPubSub();
+  process.exit(0);
+});
+process.once('SIGTERM', () => {
+  closeRedisPubSub();
+  process.exit(0);
+});
+
+const broadcastToMatch = (matchId: string, message: Record<string, unknown>) => {
+  if (redisPub && redisPub.status === 'ready') {
+    void redisPub
+      .publish(`${REDIS_CHANNEL_PREFIX}${matchId}`, JSON.stringify(message))
+      .catch((error) => {
+        console.error('Redis publish failed; falling back to local broadcast', error);
+        emitLocalToMatch(matchId, message);
+      });
+    return;
+  }
+  emitLocalToMatch(matchId, message);
 };
 
 wss.on('connection', (socket, request) => {
@@ -584,15 +650,199 @@ wss.on('connection', (socket, request) => {
   })();
 });
 
+interface BallRow {
+  batter: string;
+  bowler: string;
+  runs: number;
+  extra_type: string | null;
+  is_wicket: boolean;
+  wicket_type: string | null;
+  commentary: string | null;
+}
+
+const generateInningsSummary = async (
+  match: Record<string, unknown>,
+  inningsBalls: BallRow[]
+): Promise<string> => {
+  const innings = Number(match.innings) || 1;
+  const runs = Number(match.runs) || 0;
+  const wickets = Number(match.wickets) || 0;
+  const legalBalls = Math.max(0, Math.floor(Number(match.legal_balls) || 0));
+  const overs = formatOvers(legalBalls);
+  const target = match.target === null || match.target === undefined ? null : Number(match.target);
+
+  const batterRuns = new Map<string, number>();
+  const bowlerWickets = new Map<string, number>();
+  let fours = 0;
+  let sixes = 0;
+
+  for (const b of inningsBalls) {
+    const ballRuns = Number(b.runs) || 0;
+    if (b.extra_type !== 'wide') {
+      batterRuns.set(b.batter, (batterRuns.get(b.batter) || 0) + ballRuns);
+      if (ballRuns === 4) fours += 1;
+      if (ballRuns === 6) sixes += 1;
+    }
+    if (b.is_wicket && b.wicket_type !== 'run out') {
+      bowlerWickets.set(b.bowler, (bowlerWickets.get(b.bowler) || 0) + 1);
+    }
+  }
+
+  const topBatter = [...batterRuns.entries()].sort((a, b) => b[1] - a[1])[0];
+  const topBowler = [...bowlerWickets.entries()].sort((a, b) => b[1] - a[1])[0];
+
+  const fallbackBullets = [
+    innings === 1
+      ? `• Innings 1 finished at ${runs}/${wickets} in ${overs} overs, setting a target of ${runs + 1}.`
+      : target !== null && runs >= target
+        ? `• Innings 2 chased down the target of ${target} with ${runs}/${wickets} in ${overs} overs.`
+        : `• Innings 2 ended at ${runs}/${wickets} in ${overs} overs${target !== null ? ` (target ${target})` : ''}.`,
+    topBatter
+      ? `• Top scorer: ${topBatter[0]} with ${topBatter[1]} runs (${fours} fours, ${sixes} sixes in the innings).`
+      : `• Boundaries hit in the innings: ${fours} fours and ${sixes} sixes.`,
+    topBowler
+      ? `• Best bowler: ${topBowler[0]} with ${topBowler[1]} wicket${topBowler[1] === 1 ? '' : 's'}.`
+      : `• Wickets taken: ${wickets} across ${overs} overs.`,
+  ].join('\n');
+
+  const prompt = [
+    'Write a concise 3-bullet cricket innings summary using only the verified stats below.',
+    'Each bullet must start with "• ". Reply with only the 3 bullet lines.',
+    `Innings: ${innings}`,
+    `Score: ${runs}/${wickets} in ${overs} overs`,
+    target !== null ? `Target: ${target}` : `Target set: ${runs + 1}`,
+    `Boundaries: ${fours} fours, ${sixes} sixes`,
+    topBatter ? `Top batter: ${topBatter[0]} (${topBatter[1]} runs)` : 'Top batter: unavailable',
+    topBowler ? `Top bowler: ${topBowler[0]} (${topBowler[1]} wickets)` : 'Top bowler: unavailable',
+  ].join('\n');
+
+  try {
+    const result = await geminiModel.generateContent(prompt);
+    const text = result.response.text().trim();
+    if (text) return text;
+  } catch {
+    // Fall back to deterministic 3-bullet summary if Gemini is unavailable
+  }
+
+  return fallbackBullets;
+};
+
+const isInningsComplete = (match: Record<string, unknown>): boolean => {
+  const innings = Number(match.innings) || 1;
+  const runs = Number(match.runs) || 0;
+  const wickets = Number(match.wickets) || 0;
+  const legalBalls = Number(match.legal_balls) || 0;
+  const target = match.target === null || match.target === undefined ? null : Number(match.target);
+
+  return (
+    wickets >= 10 ||
+    legalBalls >= 30 ||
+    (innings === 2 && target !== null && runs >= target)
+  );
+};
+
 const appendDemoDelivery = async () => {
+  const precheckRes = await pool.query('SELECT * FROM matches WHERE id = $1', ['demo']);
+  const currentMatch = precheckRes.rows[0] as Record<string, unknown> | undefined;
+  if (!currentMatch) throw new Error('Demo match was not initialized');
+
+  if (isInningsComplete(currentMatch)) {
+    const currentInnings = Number(currentMatch.innings) || 1;
+    const inningsBallsRes = await pool.query<BallRow>(
+      `SELECT batter, bowler, runs, extra_type, is_wicket, wicket_type, commentary
+       FROM balls
+       WHERE match_id = $1 AND innings = $2
+       ORDER BY seq ASC`,
+      ['demo', currentInnings]
+    );
+    const summary = await generateInningsSummary(currentMatch, inningsBallsRes.rows);
+
+    const client = await pool.connect();
+    let transactionOpen = false;
+    try {
+      await client.query('BEGIN');
+      transactionOpen = true;
+      const lockedRes = await client.query('SELECT * FROM matches WHERE id = $1 FOR UPDATE', ['demo']);
+      const lockedMatch = lockedRes.rows[0] as Record<string, unknown> | undefined;
+      if (!lockedMatch) throw new Error('Demo match was not initialized');
+      if (!isInningsComplete(lockedMatch)) {
+        await client.query('ROLLBACK');
+        transactionOpen = false;
+        return;
+      }
+
+      const lockedInnings = Number(lockedMatch.innings) || 1;
+      const lockedRuns = Number(lockedMatch.runs) || 0;
+      let resetRow: Record<string, unknown> | undefined;
+      let nextTarget: number | null = null;
+
+      if (lockedInnings === 1) {
+        nextTarget = lockedRuns + 1;
+        const updated = await client.query(
+          `UPDATE matches
+           SET target = $2, innings = 2, runs = 0, wickets = 0, legal_balls = 0
+           WHERE id = $1
+           RETURNING *`,
+          ['demo', nextTarget]
+        );
+        resetRow = updated.rows[0] as Record<string, unknown> | undefined;
+      } else {
+        await client.query('DELETE FROM predictions WHERE match_id = $1', ['demo']);
+        await client.query('DELETE FROM balls WHERE match_id = $1', ['demo']);
+        const updated = await client.query(
+          `UPDATE matches
+           SET innings = 1, runs = 0, wickets = 0, legal_balls = 0, target = NULL
+           WHERE id = $1
+           RETURNING *`,
+          ['demo']
+        );
+        resetRow = updated.rows[0] as Record<string, unknown> | undefined;
+      }
+
+      if (!resetRow) throw new Error('Demo match reset returned no row');
+      await client.query('COMMIT');
+      transactionOpen = false;
+
+      const resetPayload = toMatchPayload(resetRow);
+      broadcastToMatch('demo', {
+        type: 'innings_summary',
+        innings: lockedInnings,
+        summary,
+        target: nextTarget,
+        match: resetPayload,
+      });
+      if (lockedInnings === 2) {
+        broadcastToMatch('demo', { type: 'match_reset', match: resetPayload });
+      }
+      broadcastToMatch('demo', { type: 'score', match: resetPayload });
+      return;
+    } catch (error) {
+      if (transactionOpen) {
+        try {
+          await client.query('ROLLBACK');
+        } catch (rollbackError) {
+          console.error('Failed to roll back demo innings transition', rollbackError);
+        }
+      }
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
   const client = await pool.connect();
   let transactionOpen = false;
   try {
     await client.query('BEGIN');
     transactionOpen = true;
     const matchRes = await client.query('SELECT * FROM matches WHERE id = $1 FOR UPDATE', ['demo']);
-    const match = matchRes.rows[0];
+    const match = matchRes.rows[0] as Record<string, unknown> | undefined;
     if (!match) throw new Error('Demo match was not initialized');
+    if (isInningsComplete(match)) {
+      await client.query('ROLLBACK');
+      transactionOpen = false;
+      return;
+    }
 
     const seqRes = await client.query(
       'SELECT COALESCE(MAX(seq), 0)::int AS max_seq FROM balls WHERE match_id = $1',
@@ -693,7 +943,8 @@ const startDemoTicker = () => {
 };
 
 void ensureDemoMatch()
-  .then(() => {
+  .then(async () => {
+    await setupRedisPubSub();
     server.listen(port, () => {
       console.log(`Krikbuzz server listening on port ${port}`);
       startDemoTicker();

@@ -129,6 +129,26 @@ type SpeechResultEvent = {
   results: ArrayLike<ArrayLike<{ transcript: string }>>
 }
 
+function playBallSound(context: AudioContext, isWicket: boolean) {
+  const notes = isWicket ? [740, 494, 294] : [523, 659, 784]
+  const now = context.currentTime
+
+  notes.forEach((frequency, index) => {
+    const start = now + index * 0.13
+    const oscillator = context.createOscillator()
+    const gain = context.createGain()
+    oscillator.type = isWicket ? 'triangle' : 'sine'
+    oscillator.frequency.setValueAtTime(frequency, start)
+    gain.gain.setValueAtTime(0.0001, start)
+    gain.gain.exponentialRampToValueAtTime(0.12, start + 0.025)
+    gain.gain.exponentialRampToValueAtTime(0.0001, start + 0.32)
+    oscillator.connect(gain)
+    gain.connect(context.destination)
+    oscillator.start(start)
+    oscillator.stop(start + 0.33)
+  })
+}
+
 type SpeechRecognitionLike = {
   lang: string
   interimResults: boolean
@@ -371,8 +391,31 @@ function App() {
   const lastSequence = useRef(startup.balls.reduce((max, ball) => Math.max(max, Number(ball.seq) || 0), 0))
   const hasCachedMatch = useRef(Boolean(startup.match))
   const notificationState = useRef(false)
+  const audioContextRef = useRef<AudioContext | null>(null)
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null)
   const chatEndRef = useRef<HTMLDivElement | null>(null)
+
+  const getAudioContext = useCallback(() => {
+    if (typeof window.AudioContext === 'undefined') {
+      setNotificationError('Sound effects are not supported by this browser.')
+      return null
+    }
+    if (!audioContextRef.current) audioContextRef.current = new AudioContext()
+    return audioContextRef.current
+  }, [])
+
+  const playSoundForBall = useCallback((ball: Ball) => {
+    const context = getAudioContext()
+    if (!context) return
+    const play = () => playBallSound(context, ball.is_wicket === true)
+    if (context.state === 'suspended') {
+      void context.resume().then(play).catch(() => {
+        setNotificationError('Sound could not play. Interact with the page to enable audio.')
+      })
+    } else {
+      play()
+    }
+  }, [getAudioContext])
 
   useEffect(() => {
     notificationState.current = notificationEnabled
@@ -533,6 +576,9 @@ function App() {
               icon: '/favicon.ico',
             })
           }
+          if (isNewBall && notificationState.current && (incoming.is_wicket || Number(incoming.runs) === 4 || Number(incoming.runs) === 6)) {
+            playSoundForBall(incoming)
+          }
         } else if (payload.type === 'score' || payload.type === 'match') {
           const score = normalizeMatch(payload.match ?? payload.data ?? payload)
           if (score && String(score.id) === MATCH_ID) {
@@ -579,7 +625,7 @@ function App() {
       if (reconnectTimer !== undefined) window.clearTimeout(reconnectTimer)
       socket?.close()
     }
-  }, [initialDataReady, isOnline])
+  }, [initialDataReady, isOnline, playSoundForBall])
 
   useEffect(() => {
     if (!isOnline) return
@@ -629,6 +675,12 @@ function App() {
       localStorage.setItem('krikbuzz:wicket-notifications', 'false')
       return
     }
+    const audioContext = getAudioContext()
+    if (audioContext?.state === 'suspended') {
+      void audioContext.resume().catch(() => {
+        setNotificationError('Sound could not play. Interact with the page to enable audio.')
+      })
+    }
     const permission = Notification.permission === 'default'
       ? await Notification.requestPermission()
       : Notification.permission
@@ -638,7 +690,7 @@ function App() {
     }
     setNotificationEnabled(true)
     localStorage.setItem('krikbuzz:wicket-notifications', 'true')
-  }, [notificationEnabled])
+  }, [getAudioContext, notificationEnabled])
 
   const openAuth = (mode: 'login' | 'signup') => {
     setAuthError('')

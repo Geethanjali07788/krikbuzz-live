@@ -7,7 +7,8 @@
     "build": "tsc",
     "dev": "tsx watch src/index.ts",
     "start": "node dist/index.js",
-    "test": "tsx --test tests/contract.test.ts"
+    "test": "tsx --test tests/contract.test.ts",
+    "test:load": "tsx tests/load.test.ts"
   },
   "keywords": [],
   "author": "",
@@ -19,6 +20,7 @@
     "cors": "^2.8.6",
     "dotenv": "^18.0.10",
     "express": "^5.3.0",
+    "ioredis": "^6.2.0",
     "jsonwebtoken": "^9.0.3",
     "pg": "^8.23.1",
     "ws": "^8.23.4"
