@@ -114,20 +114,25 @@ Use the Render service's HTTPS origin as the API URL (without an API path suffix
 
 ## Feature status
 
-| ID | Feature area | Implementation |
-|---|---|---|---|
-| M1 | Accounts & roles | Fan & admin signup/login with JWT & bcrypt |
-| M2 | Live scoreboard | Real-time runs, wickets, overs, run rate, target, 3s demo loop |
-| M3 | Ball-by-ball feed + AI commentary | WebSocket sub-second delivery, reconnect replay by `seq`, async Gemini commentary |
-| M4 | Over predictions | 0-5, 6-10, 11+ buckets, over-start locking, duplicate prevention, 10/3/0 scoring |
-| M5 | Live leaderboard | Real-time ranked points across users |
-| M6 | Fan chat + AI moderation | WebSocket chat, 5 msg/10s rate limit, keyword + Gemini 422 blocking |
-| M7 | Ask the Match | Deterministic SQL/TypeScript aggregation + grounded Gemini Q&A with refusal fallback |
-| G1 | Scale to 100k fans | Redis Pub/Sub horizontal fan-out + `ARCHITECTURE.md` scaling plan |
-| G2 | AI innings summary | 3-bullet automated summary generated when innings ends |
-| Bonus 1 | Voice Ask | Web Speech API voice-to-text input |
-| Bonus 2 | Offline PWA Scorecard | Web App Manifest, Service Worker, localStorage offline cache |
-| Bonus 3 | Wicket Push Notifications | Browser Notification API alerts on wickets |
+## Feature status
+
+## **Feature Implementation Status**
+
+| ID      | Feature Area                      | Implementation Details                                                                             |
+| ------- | --------------------------------- | -------------------------------------------------------------------------------------------------- |
+| M1      | Accounts & Roles                  | Fan and Admin signup/login with JWT authentication and bcrypt password hashing                     |
+| M2      | Live Scoreboard                   | Real-time runs, wickets, overs, run rate, target, and 3-second demo loop                           |
+| M3      | Ball-by-Ball Feed + AI Commentary | WebSocket sub-second delivery, reconnect replay using `seq`, and asynchronous Gemini commentary    |
+| M4      | Over Predictions                  | 0–5, 6–10, and 11+ buckets, over-start locking, duplicate prevention, and 10/3/0 scoring           |
+| M5      | Live Leaderboard                  | Real-time ranking and points calculation across users                                              |
+| M6      | Fan Chat + AI Moderation          | WebSocket chat, 5 messages/10 seconds rate limit, keyword filtering, and Gemini-based 422 blocking |
+| M7      | Ask the Match                     | Deterministic SQL/TypeScript aggregation with grounded Gemini Q&A and refusal fallback             |
+| G1      | Scale to 100K Fans                | Redis Pub/Sub horizontal fan-out and `ARCHITECTURE.md` scaling plan                                |
+| G2      | AI Innings Summary                | Automatic 3-bullet summary generation when an innings ends                                         |
+| Bonus 1 | Voice Ask                         | Web Speech API for voice-to-text input                                                             |
+| Bonus 2 | Offline PWA Scorecard             | Web App Manifest, Service Worker, and `localStorage` offline cache                                 |
+| Bonus 3 | Wicket Push Notifications         | Browser Notification API alerts when a wicket falls                                                |
+
 
 ## AI usage log
 
